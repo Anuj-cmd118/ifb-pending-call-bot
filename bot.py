@@ -189,16 +189,18 @@ def generate_csat_exfr(to, s, name):
 
 def ask_age(to, action):
     body = {"chase": "Chase list: calls past SLA, ranked by priority. Which age counts as breached?",
-            "exec": "Franchise-wise report for one executive. Show calls pending for:",
+            "exec": "Franchise-wise report for one executive. Which calls to list? (The >2 Days / >3 Days columns always count ALL pending calls.)",
             "tech": "Technician-wise report for one franchise. Show calls pending for:",
-            "ageing": "Ageing summary: each day from 0 up to N, then '>N-1 days' and '>N days' columns. Choose N:"
+            "ageing": "Ageing summary: one column per day of age (0, 1, 2...) up to the day you pick. "
+                      "Grand Total = ALL pending calls. '>2 Days' = calls 3+ days old, '>3 Days' = calls 4+ days old. "
+                      "Show day columns up to:"
             }.get(action, "Show calls pending for:")
     if action == "ageing":
-        btns = [("age_3", "Up to 3 days"), ("age_4", "Up to 4 days"), ("age_custom", "Other / custom")]
+        btns = [("age_3", "Days 0 to 3"), ("age_4", "Days 0 to 4"), ("age_custom", "Other day limit")]
     elif action == "exec":                      # includes 0-day calls via "All incl. 0 days"
-        btns = [("age_-1", "All incl. 0 days"), ("age_3", "More than 3 days"), ("age_custom", "Other / custom")]
+        btns = [("age_-1", "All pending calls"), ("age_3", "Older than 3 days"), ("age_custom", "Other age limit")]
     else:
-        btns = [("age_2", "More than 2 days"), ("age_3", "More than 3 days"), ("age_custom", "Other / custom")]
+        btns = [("age_2", "Older than 2 days"), ("age_3", "Older than 3 days"), ("age_custom", "Other age limit")]
     send_buttons(to, body, btns)
 
 def ask_types(to, s):
@@ -285,7 +287,7 @@ def ask_list_franchise(to, s, page=0):
         rows.append((f"lfrpage_{page + 1}", "More franchises >", f"{left} more"))
     rows.append(("lfr_done", "Done", "Finish"))
     s["stage"], s["lpage"] = "lists_fran", page
-    mode = "2+ days only" if s.get("lmin") else "all calls"
+    mode = "calls 2+ days old" if s.get("lmin") else "all pending calls"
     send_list(to, f"{s['lexec'].title()} ({mode}): tap a franchise, or type numbers like *2,5* "
                   f"(up to {LGROUP_MAX}) to get each as its own image in one go.",
               "Choose franchise", rows)
@@ -294,7 +296,7 @@ def generate_lists(to, s, name):
     s["lexec"] = name
     s["stage"] = "lists_age"
     send_buttons(to, f"{name.title()}: which calls should the lists include?",
-                 [("lage_0", "All calls"), ("lage_2", "2+ days only")])
+                 [("lage_0", "All pending calls"), ("lage_2", "2+ days old")])
 
 def start_list_picker(to, s, min_age):
     s["lmin"] = min_age
