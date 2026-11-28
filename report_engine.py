@@ -171,24 +171,21 @@ def _excel_3_colour_scale(values, reverse=False):
     return out
 
 
-def render_image(pv: pd.DataFrame, title: str = "", row_label: str = "Row Labels", ge_days=None) -> bytes:
+def render_image(pv: pd.DataFrame, title: str = "", row_label: str = "Row Labels",
+                 extra_cols=None, total_label: str = "Grand Total") -> bytes:
     """Draws the pivot like the Excel screenshot and returns PNG bytes.
-    ge_days=2 adds a '>=2 Days' column after Grand Total (calls that are 2+ days old)."""
+    extra_cols = [(header, Series indexed like pv incl. 'Grand Total')] are drawn after the total column."""
     if not SHOW_IMAGE_TITLE:
         title = ""
     body = pv.iloc[:-1]
     day_cols = list(pv.columns[:-1])
-    cols = [row_label] + [str(c) for c in day_cols] + ["Grand Total"]
-    ge = None
-    if ge_days is not None:
-        keep = [c for c in day_cols if isinstance(c, str) or int(c) >= ge_days]   # "30+" tail counts too
-        ge = pv[keep].sum(axis=1) if keep else pd.Series(0, index=pv.index)
-        cols.append(f">={ge_days} Days")
+    extra_cols = extra_cols or []
+    cols = [row_label] + [str(c) for c in day_cols] + [total_label] + [h for h, _ in extra_cols]
     n_rows, n_cols = len(pv) + 1, len(cols)
     n_days = len(day_cols)
 
     name_w = max(3.6, 0.13 * max(len(s) for s in pv.index) + 0.6)
-    widths = [name_w] + [0.55] * n_days + [1.3] + ([1.1] if ge is not None else [])
+    widths = [name_w] + [0.55] * n_days + [max(1.3, 0.13 * len(total_label) + 0.4)] + [1.1] * len(extra_cols)
     fig_w = sum(widths) + 0.1
     fig_h = 0.42 * n_rows + (0.55 if title else 0.15)
     fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=120)
@@ -218,21 +215,21 @@ def render_image(pv: pd.DataFrame, title: str = "", row_label: str = "Row Labels
     gt_col = n_days + 1
     totals = body["Grand Total"].values
     colours = _excel_3_colour_scale(totals)
-    ge_colours = _excel_3_colour_scale(ge.loc[body.index].values) if ge is not None else None
+    ex_colours = [_excel_3_colour_scale(ser.loc[body.index].values) for _, ser in extra_cols]
     for r, (name, row) in enumerate(body.iterrows(), start=1):
         cell(r, 0, name, ha="center")
         for c, v in enumerate(row.values[:-1], start=1):
             cell(r, c, "" if v == 0 else str(v))
         cell(r, gt_col, str(row.values[-1]), colours[r - 1])
-        if ge is not None:
-            cell(r, gt_col + 1, str(int(ge[name])), ge_colours[r - 1])
+        for k, (_, ser) in enumerate(extra_cols):
+            cell(r, gt_col + 1 + k, str(int(ser[name])), ex_colours[k][r - 1])
 
     last = n_rows - 1
     cell(last, 0, "Grand Total", total_bg, True)
     for c, v in enumerate(pv.loc["Grand Total"].values, start=1):
         cell(last, c, str(v), total_bg, True)
-    if ge is not None:
-        cell(last, gt_col + 1, str(int(ge["Grand Total"])), total_bg, True)
+    for k, (_, ser) in enumerate(extra_cols):
+        cell(last, gt_col + 1 + k, str(int(ser["Grand Total"])), total_bg, True)
 
     ax.set_xlim(0, 1); ax.set_ylim(0, 1)
     buf = io.BytesIO()
@@ -304,7 +301,30 @@ def make_report(source, min_days=3, standard_filters=True, call_type_filter=None
     if pv is None:
         return None, f"No calls found ({age}){who} with those filters."
     title = f"Pending calls{who} - {age}" + ("" if standard_filters else " (no filters)")
-    png = render_image(pv, title, row_label, ge_days=2 if (executive and not franchise) else None)
+    extra, total_label = None, "Grand Total"
+    if executive and not franchise:
+        # ">2 Days" / ">3 Days" always come from ALL of this executive's pending calls, so they
+        # match the Ageing summary. (Before: counted inside the already age-filtered table.)
+        pv_all = build_pivot(df, -1, call_type_filter, status_filter, None, cap_days=None,
+                             exclude_types=ex_t, exclude_reasons=ex_r, index_col=index_col)
+        base = df[COL_DAYS]
+        full = pv_all.iloc[:-1] if pv_all is not None else None
+        def _older(n):
+            ser = pd.Series(0, index=pv.index, dtype=int)
+            if full is not None:
+                dd = df.copy()
+                dd = dd[dd[COL_DAYS] > n]
+                if ex_t and COL_TYPE in dd: dd = dd[~dd[COL_TYPE].isin(ex_t)]
+                if ex_r and COL_REASON in dd:
+                    dd = dd[~dd[COL_REASON].astype(str).str.strip().str.lower().isin([r.lower() for r in ex_r])]
+                c = dd[index_col].value_counts()
+                ser = pd.Series({k: int(c.get(k, 0)) for k in pv.index[:-1]}, dtype=int)
+                ser["Grand Total"] = int(ser.sum())
+            return ser
+        extra = [(">2 Days", _older(2)), (">3 Days", _older(3))]
+        if min_days >= 0:
+            total_label = f"Total >{min_days} Days"
+    png = render_image(pv, title, row_label, extra_cols=extra, total_label=total_label)
     total = int(pv.loc["Grand Total", "Grand Total"])
     n = len(pv) - 1
     if franchise:
