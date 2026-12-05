@@ -38,6 +38,8 @@ def detect_report_type(source) -> str:
     raw = pd.read_excel(source, header=None, nrows=6)
     title = str(raw.iloc[0, 0]).lower() if len(raw) else ""
     cols = {str(v).strip() for v in raw.values.ravel() if pd.notna(v)}
+    if "negative response" in title or {"Negative Response Date", "Negative Response Reason"} <= cols:
+        return "nr"
     if "mandatory appointment" in title:
         return "mandatory"
     if "pending call" in title:
@@ -313,7 +315,84 @@ def _need_colour_fn(values):
 
 
 # ----------------------------------------- CSAT by executive: CSS = (Happy - Not happy) / Total
-def csat_by_executive(source):
+
+# ------------------------------------------- calls closed (from the Calls Registered file)
+CLOSED_EXCLUDE_TYPES = ["COURTESY VISIT", "DEALER DEFECTIVE REQUEST", "MANDATORY CALLS", "MANDATORY CALL"]
+
+
+def _date_range(source):
+    """(start, end) Timestamps from the 'Date Range : m/d/yyyy ... - m/d/yyyy' line, or None."""
+    import re
+    src = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
+    try:
+        top = pd.read_excel(src, header=None, nrows=3)
+    except Exception:
+        return None
+    for v in top.iloc[:, 0].astype(str):
+        d = re.findall(r"\d+/\d+/\d{4}", v)
+        if v.lower().startswith("date range") and d:
+            a, b = pd.to_datetime(d[0], format="%m/%d/%Y"), pd.to_datetime(d[-1], format="%m/%d/%Y")
+            return a, b + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+    return None
+
+
+def load_closed(source):
+    """Calls Registered export -> (closed calls DataFrame, (start, end) | None).
+    Keeps only calls with Status = Closed (and a real CLOSED TIME), one row per ticket, without courtesy / dealer defective /
+    mandatory calls and without the excluded executives."""
+    raw_bytes = source
+    src = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
+    raw = pd.read_excel(src, header=None)
+    hdr = next((i for i in range(min(10, len(raw))) if "CLOSED TIME" in raw.iloc[i].astype(str).str.strip().values), None)
+    if hdr is None:
+        raise ValueError("column 'CLOSED TIME' not found - is this the Calls Registered report?")
+    df = raw.iloc[hdr + 1:].copy()
+    df.columns = [str(c).strip() for c in raw.iloc[hdr]]
+    df = df.dropna(how="all")
+    exe = next((c for c in df.columns if c.lower() == "service executive name"), None)
+    fr = next((c for c in df.columns if c.lower() in ("franchise name", "frname")), None)
+    if exe is None or fr is None:
+        raise ValueError("Calls Registered file needs 'Service Executive Name' and 'Franchise Name' columns")
+    # The portal fills CLOSED TIME with 1/1/1900 on calls that are not closed, so a date alone proves nothing:
+    # only calls whose Status is "Closed" (not soft closure / cancelled / pending ...) with a real close time count.
+    if "Status" not in df.columns:
+        raise ValueError("column 'Status' not found - is this the Calls Registered report?")
+    df = df[df["Status"].astype(str).str.strip().str.lower() == "closed"]
+    df["_closed"] = _parse_us_dates(df["CLOSED TIME"])
+    df = df[df["_closed"].notna() & (df["_closed"].dt.year > 1990)]
+    if "Ticket No" in df.columns:
+        df = df.drop_duplicates(subset="Ticket No", keep="first")
+    if eng.COL_TYPE in df.columns:
+        df = df[~df[eng.COL_TYPE].astype(str).str.strip().str.upper().isin(CLOSED_EXCLUDE_TYPES)]
+    df["_exe"] = df[exe].fillna("(no executive)").astype(str).str.strip()
+    df["_fr"] = df[fr].fillna("").astype(str).str.strip()
+    df = eng.drop_excluded_executives(df, "_exe")
+    return df[["_exe", "_fr", "_closed"]], _date_range(raw_bytes)
+
+
+def _closed_in_period(closed, period):
+    """Closed-calls frame restricted to the CSS period. Returns (frame, note)."""
+    if closed is None:
+        return None, ""
+    cdf, crange = closed
+    note = ""
+    if period is not None:
+        cdf = cdf[(cdf["_closed"] >= period[0]) & (cdf["_closed"] <= period[1])]
+        if crange and (crange[0] > period[0] or crange[1] < period[1]):
+            note = (f"\nNote: the Calls Registered file covers {crange[0]:%d/%m/%Y} to {crange[1]:%d/%m/%Y}, "
+                    f"not the whole CSS period - Calls Closed may be low.")
+    return cdf, note
+
+
+def _closed_series(cdf, by, names):
+    """Closed-call count per row name (executive or franchise), matched ignoring case/spaces/punctuation."""
+    cnt = {}
+    for k, v in cdf[by].map(eng._norm).value_counts().items():
+        cnt[k] = int(v)
+    return pd.Series({n: cnt.get(eng._norm(n), 0) for n in names}, dtype=int)
+
+
+def csat_by_executive(source, closed=None):
     """Executive-wise CSAT. CSS = (HAPPY - NOT HAPPY) / Grand Total, where the total includes OK.
     Rows sorted worst CSS first. Returns (png, summary)."""
     df = load_csat(source)
@@ -337,21 +416,26 @@ def csat_by_executive(source):
     tot_css = (tot["HAPPY"] - tot["NOT HAPPY"]) / tot["Total"]
 
     needs = {t: [_css_need(r["HAPPY"], r["NOT HAPPY"], r["Total"], t) for _, r in g.iterrows()] for t in CSS_TARGETS}
-    headers = ["Row Labels", "HAPPY", "NOT HAPPY", "OK", "Grand Total", "CSS"] + [f"Yet to get {t}%" for t in CSS_TARGETS]
+    cdf, cnote = _closed_in_period(closed, _date_range(source))
+    cl = _closed_series(cdf, "_exe", g.index) if cdf is not None else None
+    o = 1 if cl is not None else 0                     # shifts the colour columns when "Calls Closed" is present
+    headers = ["Row Labels", "HAPPY", "NOT HAPPY", "OK", "Grand Total"] + (["Calls Closed"] if o else []) \
+        + ["CSS"] + [f"Yet to get {t}%" for t in CSS_TARGETS]
     name_w = max(3.6, 0.13 * max(len(n) for n in g.index) + 0.6)
-    widths = [name_w, 1.0, 1.3, 0.7, 1.3, 0.9] + [1.9] * len(CSS_TARGETS)
+    widths = [name_w, 1.0, 1.3, 0.7, 1.3] + ([1.5] if o else []) + [0.9] + [1.9] * len(CSS_TARGETS)
     blank = lambda v: "" if v == 0 else int(v)
-    rows = [[n, blank(r["HAPPY"]), blank(r["NOT HAPPY"]), blank(r["OK"]), int(r["Total"]), f"{r['CSS']*100:.0f}%"]
+    rows = [[n, blank(r["HAPPY"]), blank(r["NOT HAPPY"]), blank(r["OK"]), int(r["Total"])]
+            + ([int(cl[n])] if o else []) + [f"{r['CSS']*100:.0f}%"]
             + [needs[t][i] for t in CSS_TARGETS] for i, (n, r) in enumerate(g.iterrows())]
     need_tot = {t: int(sum(needs[t])) for t in CSS_TARGETS}          # sum of the rows, not recomputed from totals
-    rows.append(["Grand Total", int(tot["HAPPY"]), int(tot["NOT HAPPY"]), int(tot["OK"]), int(tot["Total"]), f"{tot_css*100:.0f}%"]
-                + [need_tot[t] for t in CSS_TARGETS])
-    colours = {5: eng._excel_3_colour_scale(g["CSS"].values, reverse=True)}
+    rows.append(["Grand Total", int(tot["HAPPY"]), int(tot["NOT HAPPY"]), int(tot["OK"]), int(tot["Total"])]
+                + ([int(cl.sum())] if o else []) + [f"{tot_css*100:.0f}%"] + [need_tot[t] for t in CSS_TARGETS])
+    colours = {5 + o: eng._excel_3_colour_scale(g["CSS"].values, reverse=True)}
     total_colours = {}
     for k, t in enumerate(CSS_TARGETS):
         f = _need_colour_fn(needs[t] + [need_tot[t]])
-        colours[6 + k] = [f(v) for v in needs[t]]
-        total_colours[6 + k] = f(need_tot[t])
+        colours[6 + o + k] = [f(v) for v in needs[t]]
+        total_colours[6 + o + k] = f(need_tot[t])
 
     import re
     src = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
@@ -364,6 +448,8 @@ def csat_by_executive(source):
     summary = (f"CSS overall {tot_css*100:.0f}% on {int(tot['Total'])} responses. "
                f"Lowest: {low.title()} {g.loc[low, 'CSS']*100:.0f}%.\n"
                f"Happy responses still needed: {yet}.")
+    if cl is not None:
+        summary += f"\nCalls closed in the CSS period: {int(cl.sum())} (responses = {100*tot['Total']/max(1, cl.sum()):.0f}% of closed)." + cnote
     return png, summary
 
 
@@ -396,7 +482,7 @@ def _css_colour(css, target):
     return (248 / 255, 105 / 255, 107 / 255)
 
 
-def csat_franchise_css(source, executive=None, targets=CSS_TARGETS):
+def csat_franchise_css(source, executive=None, targets=CSS_TARGETS, closed=None):
     """Franchise-wise CSS. executive=None -> every franchise; otherwise that executive's franchises.
     CSS = (HAPPY - NOT HAPPY) / Total incl. OK.
     'Yet to get X%' = extra HAPPY responses a franchise still needs to reach X% (0 = already there):
@@ -429,20 +515,29 @@ def csat_franchise_css(source, executive=None, targets=CSS_TARGETS):
     def fmt(v):                     # whole percent, but one decimal when rounding would cross the target line
         p = v * 100
         return f"{p:.1f}%" if (round(p) >= main > p) else f"{p:.0f}%"
-    headers = ["FR Name", "HAPPY", "NOT HAPPY", "OK", "Grand Total", "CSS"] + [f"Yet to get {t}%" for t in targets]
+    cdf, cnote = _closed_in_period(closed, _date_range(source))
+    cl = None
+    if cdf is not None:
+        if executive:
+            cdf = cdf[cdf["_exe"].str.lower() == executive.strip().lower()]
+        cl = _closed_series(cdf, "_fr", g["FR"])
+    o = 1 if cl is not None else 0
+    headers = ["FR Name", "HAPPY", "NOT HAPPY", "OK", "Grand Total"] + (["Calls Closed"] if o else []) \
+        + ["CSS"] + [f"Yet to get {t}%" for t in targets]
     name_w = max(3.6, 0.13 * max(len(n) for n in g["FR"]) + 0.6)
-    widths = [name_w, 1.0, 1.3, 0.7, 1.3, 0.9] + [1.9] * len(targets)
+    widths = [name_w, 1.0, 1.3, 0.7, 1.3] + ([1.5] if o else []) + [0.9] + [1.9] * len(targets)
     blank = lambda v: "" if v == 0 else int(v)
-    rows = [[r["FR"], blank(r["HAPPY"]), blank(r["NOT HAPPY"]), blank(r["OK"]), int(r["Total"]), fmt(r["CSS"])]
+    rows = [[r["FR"], blank(r["HAPPY"]), blank(r["NOT HAPPY"]), blank(r["OK"]), int(r["Total"])]
+            + ([int(cl[r["FR"]])] if o else []) + [fmt(r["CSS"])]
             + [int(r[f"Need{t}"]) for t in targets] for _, r in g.iterrows()]
-    rows.append(["Grand Total", int(tot["HAPPY"]), int(tot["NOT HAPPY"]), int(tot["OK"]), int(tot["Total"]), fmt(tot_css)]
-                + [need_tot[t] for t in targets])
-    colours = {5: [_css_colour(v, tgt) for v in g["CSS"].values]}
-    total_colours = {5: _css_colour(tot_css, tgt)}
+    rows.append(["Grand Total", int(tot["HAPPY"]), int(tot["NOT HAPPY"]), int(tot["OK"]), int(tot["Total"])]
+                + ([int(cl.sum())] if o else []) + [fmt(tot_css)] + [need_tot[t] for t in targets])
+    colours = {5 + o: [_css_colour(v, tgt) for v in g["CSS"].values]}
+    total_colours = {5 + o: _css_colour(tot_css, tgt)}
     for k, t in enumerate(targets):
         f = _need_colour_fn(list(g[f"Need{t}"].values) + [need_tot[t]])
-        colours[6 + k] = [f(int(v)) for v in g[f"Need{t}"].values]
-        total_colours[6 + k] = f(need_tot[t])
+        colours[6 + o + k] = [f(int(v)) for v in g[f"Need{t}"].values]
+        total_colours[6 + o + k] = f(need_tot[t])
     png = _table_png(headers, rows, widths, "", colour_cols=colours, total_row=True, total_colours=total_colours)
 
     who = f"{executive.title()}: " if executive else ""
@@ -450,6 +545,8 @@ def csat_franchise_css(source, executive=None, targets=CSS_TARGETS):
     yet = ", ".join(f"{need_tot[t]} for {t}%" for t in targets)
     summary = (f"{who}CSS {tot_css*100:.1f}% on {int(tot['Total'])} responses across {len(g)} franchises. "
                f"Below {main}%: {below}. Happy responses still needed: {yet}.")
+    if cl is not None:
+        summary += f"\nCalls closed in the CSS period: {int(cl.sum())}." + cnote
     return png, summary
 
 
@@ -864,3 +961,77 @@ def mandatory_franchises(df, executive):
     d["_fr"] = d["Franchise Name"].fillna("(no franchise)").astype(str).str.strip()
     png, summary = _mand_table(d, "_fr", "Franchise")
     return png, summary.replace("Mandatory appointments:", f"{executive.title()} - mandatory appointments:", 1)
+
+
+# ================================================================ Negative Response (NR) report
+NR_REASON_COL = "Negative Response Reason"
+
+
+def _nr_short(r) -> str:
+    t = str(r).strip() if pd.notna(r) else ""
+    if not t or t.lower() == "nan":
+        return "(no reason)"
+    for pre in ("Problem not resolved - ", "Immediate Action Required - "):
+        if t.lower().startswith(pre.lower()):
+            t = t[len(pre):]
+    return t
+
+
+def load_nr(source) -> pd.DataFrame:
+    """Negative Response (NR Date) export: 2 title rows, header on row 3, one row per ticket."""
+    if isinstance(source, (bytes, bytearray)):
+        source = io.BytesIO(source)
+    raw = pd.read_excel(source, header=None)
+    hdr = next((i for i in range(min(10, len(raw))) if NR_REASON_COL in raw.iloc[i].astype(str).str.strip().values), None)
+    if hdr is None:
+        raise ValueError(f"column '{NR_REASON_COL}' not found - is this the Negative Response report?")
+    df = raw.iloc[hdr + 1:].copy()
+    df.columns = [str(c).strip() for c in raw.iloc[hdr]]
+    df = df.dropna(how="all")
+    if "Ticket No" in df.columns:
+        df = df[df["Ticket No"].notna()].drop_duplicates(subset="Ticket No", keep="first")
+    df[eng.COL_EXEC] = df[eng.COL_EXEC].fillna("(no executive)").astype(str).str.strip()
+    df["_reason"] = df[NR_REASON_COL].map(_nr_short)
+    df["_fr"] = df[eng.COL_FRANCHISE].fillna("(no franchise)").astype(str).str.strip()
+    return eng.drop_excluded_executives(df, eng.COL_EXEC)
+
+
+def _nr_table(df, by, label, who="", unit="rows"):
+    """`by` x negative-response reason, most calls first, Grand Total row."""
+    g = pd.crosstab(df[by], df["_reason"])
+    g = g[g.sum().sort_values(ascending=False).index]            # commonest reason first
+    g["Total"] = g.sum(axis=1)
+    g = g.sort_values("Total", ascending=False)
+    reasons = list(g.columns[:-1])
+    tot = g.sum()
+    headers = [label] + reasons + ["Grand Total"]
+    name_w = max(3.6, 0.13 * max(len(n) for n in g.index) + 0.6)
+    widths = [name_w] + [max(1.2, 0.1 * len(r) + 0.5) for r in reasons] + [1.3]
+    blank = lambda v: "" if v == 0 else int(v)
+    rows = [[n] + [blank(r[c]) for c in reasons] + [int(r["Total"])] for n, r in g.iterrows()]
+    rows.append(["Grand Total"] + [int(tot[c]) for c in reasons] + [int(tot["Total"])])
+    colours = {len(headers) - 1: eng._excel_3_colour_scale(g["Total"].values)}
+    png = _table_png(headers, rows, widths, "", colour_cols=colours, total_row=True)
+    top = g.index[0]
+    summary = (f"{who}Negative responses: {int(tot['Total'])} calls across {len(g)} {unit}. "
+               f"Most: {top.title()} ({int(g.loc[top, 'Total'])}). "
+               f"Commonest reason: {reasons[0]} ({int(tot[reasons[0]])}).")
+    return png, summary
+
+
+def nr_by_executive(df):
+    if df.empty:
+        return None, "No negative responses left after removing the excluded executives."
+    png, summary = _nr_table(df, eng.COL_EXEC, "Executive", unit="executives")
+    return png, summary
+
+
+def nr_executives(df):
+    return df[eng.COL_EXEC].value_counts()
+
+
+def nr_franchises(df, executive):
+    d = df[df[eng.COL_EXEC].str.lower() == executive.strip().lower()]
+    if d.empty:
+        return None, f"No negative responses found for {executive.title()}."
+    return _nr_table(d, "_fr", "Franchise", f"{executive.title()} - ", unit="franchises")
