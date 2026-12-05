@@ -32,6 +32,8 @@ HEAD = {"Authorization": f"Bearer {TOKEN}"}
 
 app = Flask(__name__)
 sessions = {}          # {phone: {"stage":..., "file": bytes, "min_days": int, ...}}
+closed_store = {}      # {phone: {"data": (df, range), "ts": t}}  Calls Registered, kept for the CSS "Calls Closed" column
+CLOSED_TTL = 60 * 60   # seconds the Calls Registered data is kept
 seen_ids = set()       # WhatsApp can deliver the same message twice
 SESSION_TTL = 30 * 60  # seconds idle before the uploaded Excel is dropped from memory
 PENDING_TTL = 10 * 60  # after a pending-call report: the parsed file is kept this long for more reports
@@ -47,6 +49,8 @@ def _reaper():
         now = time.time()
         for k in [k for k, v in list(sessions.items()) if now - v.get("ts", now) > v.get("ttl", SESSION_TTL)]:
             sessions.pop(k, None)
+        for k in [k for k, v in list(closed_store.items()) if now - v["ts"] > CLOSED_TTL]:
+            closed_store.pop(k, None)
         if len(seen_ids) > 5000:
             seen_ids.clear()
 
@@ -101,8 +105,15 @@ def ask_action(to, body="Got the pending call file. What do you need?"):
                ("act_tech", "Franchise technicians", "One franchise, technician-wise"),
                ("act_lists", "Franchise call lists", "Call list image per franchise")])
 
+def get_closed(to):
+    c = closed_store.get(to)
+    return c["data"] if c else None
+
 def ask_csat(to):
-    send_list(to, "Got the customer satisfaction file. What do you need?", "Choose report",
+    have = get_closed(to) is not None
+    note = ("Calls Closed column: ON (from your Calls Registered file)." if have else
+            "Tip: send the Calls Registered Excel too (before or after this) to add a Calls Closed column.")
+    send_list(to, f"Got the customer satisfaction file. What do you need?\n{note}", "Choose report",
               [("csat_exec", "CSS by executive", "All executives, worst first"),
                ("csat_exfr", "Executive's franchises", "Franchise-wise CSS, one executive"),
                ("csat_fr", "Franchise scorecard", "10 lowest franchises by % not happy")])
@@ -183,7 +194,7 @@ def generate_soft(to, s, kind, name=None):
 
 def generate_csat_exfr(to, s, name):
     send_text(to, f"Building {name.title()}'s franchise-wise CSS report...")
-    png, summary = ins.csat_franchise_css(s["file"], name)
+    png, summary = ins.csat_franchise_css(s["file"], name, closed=get_closed(to))
     send_image(to, png, summary) if png else send_text(to, summary)
     finish(to)
 
@@ -259,7 +270,7 @@ def generate_ageing(to, s):
 
 def generate_csat_exec(to, s):
     send_text(to, "Building the executive-wise CSS report...")
-    png, summary = ins.csat_by_executive(s["file"])
+    png, summary = ins.csat_by_executive(s["file"], closed=get_closed(to))
     send_image(to, png, summary) if png else send_text(to, summary)
     finish(to)
 
@@ -375,6 +386,27 @@ def generate_mand_exec(to, s, name):
     send_image(to, png, summary) if png else send_text(to, summary)
     ask_mand_exec(to, s, s.get("mpage", 0))       # back to the picker; session stays open
 
+NPAGE = 8   # 8 executives + "More" + "Done" = 10 rows (WhatsApp list limit)
+
+def ask_nr_exec(to, s, page=0):
+    names = s["nrnames"]
+    cnt = ins.nr_executives(s["df"])
+    chunk = names[page * NPAGE:(page + 1) * NPAGE]
+    rows = [(f"nex_{page * NPAGE + i}", n.title()[:24], f"{int(cnt[n])} negative responses") for i, n in enumerate(chunk)]
+    left = len(names) - (page + 1) * NPAGE
+    if left > 0:
+        rows.append((f"nexpage_{page + 1}", "More executives >", f"{left} more"))
+    rows.append(("nex_done", "Done", "Finish"))
+    s["stage"], s["npage"] = "nr", page
+    send_list(to, "Pick an executive for his franchise-wise negative responses (or type part of the name).",
+              "Choose executive", rows)
+
+def generate_nr_exec(to, s, name):
+    send_text(to, f"Building {name.title()}'s franchise-wise negative response report...")
+    png, summary = ins.nr_franchises(s["df"], name)
+    send_image(to, png, summary) if png else send_text(to, summary)
+    ask_nr_exec(to, s, s.get("npage", 0))        # back to the picker; session stays open
+
 def finish(to):
     s = sessions.get(to)
     if s and s.get("rtype") == "pending" and s.get("df") is not None:
@@ -428,11 +460,24 @@ def handle(msg):
                 ins.load_soft_closure(data)
             elif rtype == "mandatory":
                 df = ins.load_mandatory(data)             # parsed once, cached for the executive picks
+            elif rtype == "nr":
+                df = ins.load_nr(data)
+            elif rtype == "registered":
+                closed = ins.load_closed(data)
         except Exception as e:
             send_text(to, f"I couldn't read that file: {e}")
             sessions.pop(to, None)
             return
-        s.clear(); s.update({"file": None if rtype in ("pending", "mandatory") else data, "df": df, "rtype": rtype})
+        if rtype == "registered":                         # kept on the side: does NOT wipe an open CSS session
+            closed_store[to] = {"data": closed, "ts": time.time()}
+            n = len(closed[0])
+            send_text(to, f"Got the Calls Registered file: {n} closed calls (courtesy / dealer defective / mandatory removed). "
+                          "They will be counted in the *Calls Closed* column of the CSS reports for the CSS file's date range. "
+                          "Send the Customer satisfaction score Excel now" + (" or pick a CSS report again." if s.get("rtype") == "csat" else "."))
+            if s.get("rtype") == "csat" and s.get("file"):
+                ask_csat(to)
+            return
+        s.clear(); s.update({"file": None if rtype in ("pending", "mandatory", "nr") else data, "df": df, "rtype": rtype})
         _touch(s)
         if rtype == "pending":
             s["stage"] = "action"; ask_action(to)
@@ -449,12 +494,17 @@ def handle(msg):
                 ask_mand_exec(to, s, 0)
             else:
                 finish(to)
-        elif rtype == "registered":
-            send_text(to, "I recognise this as the *Calls Registered* report. I can't summarise it yet - "
-                          "tell the developer what you want from it and it will be added next.")
-            sessions.pop(to, None)
+        elif rtype == "nr":
+            send_text(to, "Building the Negative Response report...")
+            png, summary = ins.nr_by_executive(df)
+            send_image(to, png, summary) if png else send_text(to, summary)
+            if png:
+                s["nrnames"] = list(ins.nr_executives(df).index)
+                ask_nr_exec(to, s, 0)
+            else:
+                finish(to)
         else:
-            send_text(to, "I don't recognise this file. Send the *Pending call*, *Customer satisfaction score*, *Soft Closure* or *Mandatory Appointment* Excel.")
+            send_text(to, "I don't recognise this file. Send the *Pending call*, *Customer satisfaction score*, *Soft Closure*, *Mandatory Appointment*, *Negative Response* or *Calls Registered* Excel.")
             sessions.pop(to, None)
         return
 
@@ -467,7 +517,7 @@ def handle(msg):
 
     if text.lower() in ("hi", "hello", "menu", "start", "cancel"):
         sessions.pop(to, None)
-        send_text(to, "Hi! Send me the *Pending call*, *Customer satisfaction score*, *Soft Closure* or *Mandatory Appointment* Excel from the portal.")
+        send_text(to, "Hi! Send me the *Pending call*, *Customer satisfaction score*, *Soft Closure*, *Mandatory Appointment*, *Negative Response* or *Calls Registered* Excel from the portal.")
         return
 
     if s["stage"] == "csat" and reply in ("csat_exec", "csat_exfr", "csat_fr"):
@@ -535,6 +585,21 @@ def handle(msg):
             send_text(to, f"{len(names)} franchises match. Type more of the name.")
         else:
             send_text(to, f"No franchise matching '{text}'. Try another name, or type *hi* to start over.")
+    elif s["stage"] == "nr" and reply == "nex_done":
+        finish(to)
+    elif s["stage"] == "nr" and reply and reply.startswith("nexpage_"):
+        ask_nr_exec(to, s, int(reply.split("_")[1]))
+    elif s["stage"] == "nr" and reply and reply.startswith("nex_"):
+        generate_nr_exec(to, s, s["nrnames"][int(reply.split("_")[1])])
+    elif s["stage"] == "nr" and text:
+        q = text.lower()
+        names = [n for n in s["nrnames"] if q in n.lower()]
+        if len(names) == 1:
+            generate_nr_exec(to, s, names[0])
+        elif names:
+            send_text(to, "More than one match: " + ", ".join(n.title() for n in names[:6]) + ". Type a fuller name.")
+        else:
+            send_text(to, f"No executive matching '{text}'. Try another name, or type *hi* to start over.")
     elif s["stage"] == "mand" and reply == "mex_done":
         finish(to)
     elif s["stage"] == "mand" and reply and reply.startswith("mexpage_"):
@@ -623,7 +688,7 @@ def handle(msg):
         s["filters"] = reply
         generate(to, s)
     elif s["stage"] == "idle":
-        send_text(to, "Send me the *Pending call*, *Customer satisfaction score*, *Soft Closure* or *Mandatory Appointment* Excel to get started.")
+        send_text(to, "Send me the *Pending call*, *Customer satisfaction score*, *Soft Closure*, *Mandatory Appointment*, *Negative Response* or *Calls Registered* Excel to get started.")
     else:
         send_text(to, "Please use the options above, or type *hi* to start over.")
 
